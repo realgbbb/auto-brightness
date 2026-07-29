@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Waybar scroll handler for the senslight module. If an external DDC/CI monitor
+# is connected, a scroll nudges IT (via ddcutil), persisting the change as a
+# non-learning offset the daemon keeps honoring (~/.local/bin/auto-brightness).
+# Otherwise it nudges the internal panel via brightnessctl (logind, no sudo).
+# Usage: auto-brightness-scroll up|down
+set -u
+
+STEP=5
+EXT_MIN=15                                          # match the daemon's floor
+EXT_MAX=100
+EXT_A=26.0; EXT_B=-2.0                               # match the daemon's external curve
+STATE_FILE="$HOME/.cache/auto-brightness.state"
+OFFSET_DIR="$HOME/.cache/auto-brightness/offsets"   # per-EDID, shared with daemon
+
+dir="${1:-up}"
+case "$dir" in up) sign=1 ;; down) sign=-1 ;; *) echo "usage: $0 up|down" >&2; exit 1 ;; esac
+
+# Same cheap sysfs resolution the daemon uses: connector -> bus + EDID key.
+resolve_ext_conn() {
+  local c name
+  for c in /sys/class/drm/card*-*; do
+    name=$(basename "$c")
+    [[ "$name" == *eDP* ]] && continue
+    [[ "$(cat "$c/status" 2>/dev/null)" == connected ]] || continue
+    [[ -d "$c/ddc/i2c-dev" ]] || continue
+    echo "$c"; return 0
+  done
+  return 1
+}
+edid_key() {
+  local conn="$1" e=""     # e="" is required: `set -u` would abort on an unset var
+  if [[ -s "$conn/edid" ]]; then e=$(sha256sum "$conn/edid" 2>/dev/null | cut -c1-16); fi
+  [[ -n "$e" ]] && echo "$e" || basename "$conn"
+}
+
+conn=$(resolve_ext_conn || true)
+
+if [[ -n "$conn" ]]; then
+  # External monitor: adjust the persisted per-EDID OFFSET directly by one step
+  # (NOT a delta from the daemon's published %, which lags a poll behind and made
+  # fast scrolls race — draining the offset while the monitor barely moved). We
+  # then compute the resulting brightness ourselves from live lux with the SAME
+  # curve the daemon uses, so we agree instead of fighting, and push it now for
+  # instant feedback. Anti-windup: at the 0/100 rails the offset is pinned to
+  # exactly what reaches the rail, so reversing direction responds immediately.
+  bus=$(ls "$conn/ddc/i2c-dev" 2>/dev/null | head -1); bus=${bus#i2c-}
+  off_file="$OFFSET_DIR/$(edid_key "$conn")"
+  mkdir -p "$OFFSET_DIR" 2>/dev/null
+
+  # Live lux from the ALS (instantaneous; the daemon smooths, close enough).
+  lux=0
+  for d in /sys/bus/iio/devices/iio:device*; do
+    [[ "$(cat "$d/name" 2>/dev/null)" == als ]] || continue
+    raw=$(cat "$d/in_illuminance_raw" 2>/dev/null) || continue
+    sc=$(cat "$d/in_illuminance_scale" 2>/dev/null); sc=${sc:-1}
+    lux=$(awk -v r="$raw" -v s="$sc" 'BEGIN{printf "%.3f", r*s}'); break
+  done
+
+  off=$(cat "$off_file" 2>/dev/null || echo 0)
+  new_off=$(( off + sign*STEP ))
+  # Compute target from curve+offset, clamp to [MIN,MAX], and back-compute the
+  # offset at a rail (anti-windup). awk prints: "<target> <clamped_offset>".
+  read -r new off < <(awk -v l="$lux" -v A="$EXT_A" -v B="$EXT_B" -v off="$new_off" \
+                          -v mn="$EXT_MIN" -v mx="$EXT_MAX" 'BEGIN{
+    lx=(l<1?1:l); curve=A*(log(lx)/log(10))+B; p=curve+off;
+    if(p>mx){p=mx; off=mx-curve} else if(p<mn){p=mn; off=mn-curve}
+    if(off>100)off=100; if(off<-100)off=-100;
+    printf "%d %d", p+0.5, off+0.5 }')
+  echo "$off" > "$off_file"
+  ddcutil --bus "$bus" setvcp 10 "$new" >/dev/null 2>&1 &
+else
+  # No external monitor: fall back to the internal panel. The daemon detects
+  # this change and converts it to its own internal offset.
+  [[ $sign -gt 0 ]] && op="${STEP}%+" || op="${STEP}%-"
+  brightnessctl set "$op" >/dev/null 2>&1
+fi

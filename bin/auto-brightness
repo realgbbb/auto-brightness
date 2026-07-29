@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# Deterministic ambient-light -> backlight daemon. No learning: brightness is a
+# fixed function of the light sensor. Sets brightness via brightnessctl (logind,
+# no sudo). Tune the CURVE constants below; restart the service after editing.
+set -u
+
+# --- CURVE (edit these) -----------------------------------------------------
+# Brightness% = A*log10(lux) + B, clamped to [MIN_PCT, MAX_PCT].
+# Anchors used to pick A/B:  lux 10 -> ~15%,  lux 2000 -> ~70%.
+A=24.0
+B=-9.0
+MIN_PCT=12          # never dimmer than this
+MAX_PCT=100         # never brighter than this
+# Keyboard backlight (asus, levels 0..3): Apple-style. Off once the room has
+# enough light to see the keys, ramping brighter as it gets darker. Thresholds
+# are the UPPER lux bound of each level (edit to taste):
+#   lux < KBD_LUX3 -> 3 (dark)   < KBD_LUX2 -> 2 (dim)   < KBD_LUX1 -> 1 (low)
+#   otherwise -> 0 (off, normal room light and up)
+KBD_DEV="asus::kbd_backlight"
+KBD_LUX3=6          # below this -> full brightness (level 3)
+KBD_LUX2=25         # below this -> level 2
+KBD_LUX1=80         # below this -> level 1; at/above -> off (0)
+KBD_HYST=0.30       # hysteresis band (+/-30%) around each threshold, anti-flicker
+# Built-in-usage gate (Apple-like idle-off, but device-specific): the laptop
+# keyboard backlight only makes sense when you're using the LAPTOP. We watch the
+# built-in keyboard + touchpad by NAME (event node auto-resolved, survives
+# renumbering) and keep the backlight dark unless one of them was used within
+# KBD_ACTIVE_SECS. So typing on an EXTERNAL keyboard leaves it off, and it fades
+# out when you step away. If none are readable, the gate is disabled (pure
+# ambient). Instant-on: a keypress lights it immediately, not on the next poll.
+KBD_INPUT_NAMES=("AT Translated Set 2 keyboard" "ASUF1208:00 2808:0218 Touchpad")
+KBD_ACTIVE_SECS=12
+KBD_ACT_STAMP="$HOME/.cache/auto-brightness-kbd.active"
+KBD_LEVEL_FILE="$HOME/.cache/auto-brightness-kbd.level"   # ambient target, for instant-on
+# Responsiveness.
+POLL=0.7            # seconds between samples
+EMA=0.4            # lux smoothing weight (0..1, higher = snappier)
+DEADBAND_RAW=3      # ignore backlight changes smaller than this (anti-flicker)
+MANUAL_RAW=6        # panel change bigger than this vs our last write = you moved it
+# Manual changes become a lasting OFFSET added to the curve (non-learning curve,
+# but the offset itself IS remembered): auto-brightness keeps tracking light,
+# shifted by your preference until you nudge again. The offset is PERSISTED PER
+# DISPLAY (keyed by EDID, macOS-style) so it survives restarts and returns when
+# you replug the same monitor. Offset is bounded to +/-100%. See OFFSET_DIR.
+# External monitor (DDC/CI via ddcutil) --------------------------------------
+# When an external monitor is connected we ALSO track ambient light on it, via
+# DDC/CI. DDC/CI is slow (~100ms/op) so writes are coarse and rate-limited, and
+# run in the background so the poll loop never stalls. The bus is resolved
+# cheaply from sysfs (no `ddcutil detect` scan). SEPARATE CURVE: the external is
+# typically a dimmer 4K IPS panel (~300 nits) with different gamma than this
+# laptop's OLED (~400-500 nits), so identical % != identical perceived
+# brightness. It gets its own EXT_A/EXT_B curve and a higher floor. LID GUARD:
+# the ALS lives on the laptop lid, so when the lid is CLOSED (clamshell/docked)
+# it is covered and reads ~0 lux — we must NOT drive the external to minimum.
+# Instead we fall back to EXT_DEFAULT_PCT and surface a warning. Scroll on the
+# waybar icon nudges the external (persisted per-EDID like the internal panel).
+EXT_ENABLE=1
+EXT_A=26.0               # external curve: brighter overall + gentler than the
+EXT_B=-2.0               #   OLED's (A=24,B=-9) to match a dimmer IPS panel.
+EXT_MIN=15               # IPS looks washed-out/glowy very dim; keep a higher floor
+EXT_MAX=100              # never brighter than this on the external
+EXT_DEADBAND=4           # only push a new external value if it differs by > this %
+EXT_MIN_INTERVAL=3       # min seconds between external DDC/CI writes
+EXT_DEFAULT_PCT=55       # lid-closed / sensor-covered fallback brightness
+STATE_FILE="$HOME/.cache/auto-brightness.state"            # published for waybar
+LID_STATE="/proc/acpi/button/lid/LID/state"
+# Persistent per-display manual offsets: one small file per display, named by a
+# hash of its EDID. Shared with auto-brightness-scroll (which writes the external
+# one). Deleting a file forgets that monitor's bias; deleting the dir resets all.
+OFFSET_DIR="$HOME/.cache/auto-brightness/offsets"
+# ---------------------------------------------------------------------------
+
+find_als() {
+  local d
+  for d in /sys/bus/iio/devices/iio:device*; do
+    [[ "$(cat "$d/name" 2>/dev/null)" == als ]] && { echo "$d"; return 0; }
+  done
+  return 1
+}
+
+# Resolve the sysfs connector dir of the first connected NON-eDP display with a
+# DDC bus (the external monitor), straight from sysfs — cheap, no `ddcutil
+# detect` scan. Empty if none. Bus + EDID key are derived from it below.
+resolve_ext_conn() {
+  local c name
+  for c in /sys/class/drm/card*-*; do
+    name=$(basename "$c")
+    [[ "$name" == *eDP* ]] && continue
+    [[ "$(cat "$c/status" 2>/dev/null)" == connected ]] || continue
+    [[ -d "$c/ddc/i2c-dev" ]] || continue
+    echo "$c"; return 0
+  done
+  return 1
+}
+# i2c bus number for a connector dir (from its ddc/i2c-dev/i2c-N entry).
+bus_of_conn() { local b; b=$(ls "$1/ddc/i2c-dev" 2>/dev/null | head -1); echo "${b#i2c-}"; }
+
+# Stable per-display key from its EDID (first 16 hex of the sha256). Falls back
+# to the connector name if the EDID is missing/empty (e.g. some eDP panels).
+edid_key() {
+  local conn="$1" e=""     # e="" is required: `set -u` would abort on an unset var
+  if [[ -s "$conn/edid" ]]; then
+    e=$(sha256sum "$conn/edid" 2>/dev/null | cut -c1-16)
+  fi
+  [[ -n "$e" ]] && echo "$e" || basename "$conn"
+}
+# Read / atomically write a display's persisted manual offset (percent).
+load_offset() { cat "$OFFSET_DIR/$1" 2>/dev/null || echo 0; }
+save_offset() {
+  printf '%s' "$2" > "$OFFSET_DIR/$1.tmp" 2>/dev/null &&
+    mv "$OFFSET_DIR/$1.tmp" "$OFFSET_DIR/$1" 2>/dev/null
+}
+
+# Is the laptop lid closed? (ALS is lid-mounted, so closed = sensor covered.)
+lid_closed() { [[ "$(cat "$LID_STATE" 2>/dev/null)" == *closed* ]]; }
+
+# Resolve the /dev/input/eventN node whose device Name contains $1.
+find_event_for_name() {
+  awk -v want="$1" 'BEGIN{RS="";FS="\n"} {
+    name=""; hand="";
+    for(i=1;i<=NF;i++){ if($i ~ /^N: Name=/) name=$i; if($i ~ /^H: Handlers=/) hand=$i }
+    if (index(name, want) > 0 && match(hand, /event[0-9]+/)) {
+      print "/dev/input/" substr(hand, RSTART, RLENGTH); exit
+    }
+  }' /proc/bus/input/devices
+}
+
+# Reader: touch the activity stamp on ANY input from $dev. Also does instant-on —
+# if the ambient target is >0 and the LED is currently off, light it right away so
+# the keyboard doesn't wait for the daemon's next poll. Uses dd (NOT bash read,
+# which drops the NUL bytes that fill evdev's 24-byte event structs) to block
+# until one event, then react.
+watch_input_dev() {
+  local dev="$1" lvl
+  while :; do
+    if dd if="$dev" bs=24 count=1 status=none >/dev/null 2>&1; then
+      : > "$KBD_ACT_STAMP"
+      lvl=$(cat "$KBD_LEVEL_FILE" 2>/dev/null || echo 0)
+      if [[ "$lvl" != 0 && "$(cat "/sys/class/leds/$KBD_DEV/brightness" 2>/dev/null)" == 0 ]]; then
+        brightnessctl -q --device="$KBD_DEV" set "$lvl" >/dev/null 2>&1
+      fi
+    else
+      sleep 2   # device unreadable/vanished; retry
+    fi
+  done
+}
+
+KBD_WATCH_PIDS=()
+KBD_GATE=0
+start_kbd_watchers() {
+  local nm dev
+  for nm in "${KBD_INPUT_NAMES[@]}"; do
+    dev=$(find_event_for_name "$nm")
+    [[ -n "$dev" && -r "$dev" ]] || { log "kbd-gate: '$nm' not readable, skipping"; continue; }
+    watch_input_dev "$dev" &
+    KBD_WATCH_PIDS+=($!)
+    KBD_GATE=1
+    log "kbd-gate: watching $dev ($nm)"
+  done
+  (( KBD_GATE )) || log "kbd-gate: no built-in devices readable -> pure ambient (no gate)"
+}
+cleanup() { (( ${#KBD_WATCH_PIDS[@]} )) && kill "${KBD_WATCH_PIDS[@]}" 2>/dev/null; }
+# EXIT covers normal exit; INT/TERM must also actually exit (a trap on TERM
+# replaces the default kill, so without the explicit exit the loop resumes and
+# systemd has to SIGKILL us after the stop timeout).
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
+
+BL=/sys/class/backlight/intel_backlight
+BL_MAX=$(cat "$BL/max_brightness")
+
+ALS=""
+smoothed=""
+last_kbd=-1         # physical kbd LED level we last wrote (0 when gated off)
+amb_level=-1        # ambient target level (hysteresis state, gate-independent)
+offset_pct=0        # live manual offset added to the curve
+last_set=""         # raw value we last wrote, used to detect your manual changes
+ext_last_set=-1     # external % we last pushed via DDC/CI
+ext_last_time=0     # epoch of last external write (rate limit)
+ext_write_pid=""    # bg ddcutil writer PID (single-writer guard)
+
+log() { echo "auto-brightness: $*"; }
+
+# Persistent per-EDID offsets: restore this laptop panel's saved bias so a nudge
+# from a previous session is honored again (macOS-style). The external monitor's
+# offset is loaded per-loop once its EDID is known (it may be plugged/unplugged).
+mkdir -p "$OFFSET_DIR" 2>/dev/null
+INT_CONN=$(ls -d /sys/class/drm/card*-eDP-* 2>/dev/null | head -1)
+INT_KEY=$([[ -n "$INT_CONN" ]] && edid_key "$INT_CONN" || echo internal)
+INT_KEY=${INT_KEY:-internal}    # never let the key be empty (would break persistence)
+offset_pct=$(load_offset "$INT_KEY")
+saved_offset=$offset_pct
+log "internal panel key=$INT_KEY restored offset=${offset_pct}%"
+
+start_kbd_watchers
+
+while true; do
+  # (Re)discover the ALS if it disappears (e.g. after suspend/firmware reload).
+  if [[ -z "$ALS" || ! -r "$ALS/in_illuminance_raw" ]]; then
+    ALS=$(find_als) || { log "no ALS sensor found, retrying"; sleep 3; continue; }
+    scale=$(cat "$ALS/in_illuminance_scale" 2>/dev/null); scale=${scale:-1}
+    log "using sensor $ALS (scale $scale)"
+  fi
+
+  raw=$(cat "$ALS/in_illuminance_raw" 2>/dev/null) || { ALS=""; continue; }
+  lux=$(awk -v r="$raw" -v s="$scale" 'BEGIN{printf "%.3f", r*s}')
+
+  # Exponential moving average on lux to filter sensor noise.
+  if [[ -z "$smoothed" ]]; then smoothed=$lux; else
+    smoothed=$(awk -v n="$lux" -v o="$smoothed" -v a="$EMA" 'BEGIN{printf "%.3f", a*n+(1-a)*o}')
+  fi
+
+  cur=$(cat "$BL/brightness")
+
+  # Detect a manual change: if the panel differs from what we last wrote, you
+  # (keys / waybar scroll) moved it. Turn that into a lasting offset so the
+  # curve is honored going forward instead of snapping back.
+  if [[ -n "$last_set" ]]; then
+    d=$(( cur - last_set )); ad=${d#-}
+    if (( ad > MANUAL_RAW )); then
+      offset_pct=$(awk -v c="$cur" -v m="$BL_MAX" -v l="$smoothed" -v A="$A" -v B="$B" 'BEGIN{
+        lx=(l<1?1:l); curve=A*(log(lx)/log(10))+B; o=(c/m*100.0)-curve;
+        if(o<-100)o=-100; if(o>100)o=100; printf "%.1f", o }')
+      # Persist the new bias for this panel (keyed by EDID) so it survives restart.
+      if [[ "$offset_pct" != "$saved_offset" ]]; then
+        save_offset "$INT_KEY" "$offset_pct"; saved_offset=$offset_pct
+      fi
+    fi
+  fi
+
+  # Curve + manual offset -> target raw (hard-clamped to [MIN_PCT, MAX_PCT]).
+  target_raw=$(awk -v l="$smoothed" -v A="$A" -v B="$B" -v off="$offset_pct" \
+                   -v mn="$MIN_PCT" -v mx="$MAX_PCT" -v m="$BL_MAX" 'BEGIN{
+    lx=(l<1?1:l); p=A*(log(lx)/log(10))+B+off; if(p<mn)p=mn; if(p>mx)p=mx;
+    printf "%d", (p/100.0*m)+0.5 }')
+
+  [[ -n "${ABDEBUG:-}" ]] && log "lux=$smoothed offset=$offset_pct cur=$cur last_set=$last_set target=$target_raw"
+  gap=$(( target_raw - cur )); ag=${gap#-}
+  if (( ag > DEADBAND_RAW )); then
+    # Ease toward the target: move ~half the gap each tick (min 4 raw).
+    step=$(( ag/2 )); (( step < 4 )) && step=4; (( step > ag )) && step=$ag
+    if (( gap > 0 )); then next=$(( cur + step )); else next=$(( cur - step )); fi
+    brightnessctl -q set "${next}" >/dev/null 2>&1
+    last_set=$next
+  else
+    last_set=$cur
+  fi
+
+  # --- External monitor via DDC/CI ------------------------------------------
+  # Drive any connected external monitor from the same curve, but coarsely and
+  # rate-limited (DDC/CI is slow). Lid closed = ALS covered -> use a fixed
+  # default + warn instead of following the (bogus, near-zero) lux reading.
+  ext_conn=""; ext_bus=""; ext_warn=""; ext_off=0; lidc=0
+  lid_closed && lidc=1
+  if (( EXT_ENABLE )); then ext_conn=$(resolve_ext_conn || true); fi
+  if [[ -n "$ext_conn" ]]; then
+    ext_bus=$(bus_of_conn "$ext_conn")
+    ext_off=$(load_offset "$(edid_key "$ext_conn")")   # persisted per-EDID nudge
+    if (( lidc )); then
+      ext_warn="Lid closed — ambient sensor covered; external held at default"
+    fi
+    ext_target=$(awk -v l="$smoothed" -v A="$EXT_A" -v B="$EXT_B" -v off="$ext_off" \
+                     -v lidc="$lidc" -v df="$EXT_DEFAULT_PCT" -v mn="$EXT_MIN" -v mx="$EXT_MAX" 'BEGIN{
+      if (lidc==1) p=df+off; else { lx=(l<1?1:l); p=A*(log(lx)/log(10))+B+off; }
+      if(p<mn)p=mn; if(p>mx)p=mx; printf "%d", p+0.5 }')
+    now=$(printf '%(%s)T' -1)
+    ed=$(( ext_target - ext_last_set )); ead=${ed#-}
+    if (( ext_last_set < 0 )) || { (( ead > EXT_DEADBAND )) && (( now - ext_last_time >= EXT_MIN_INTERVAL )); }; then
+      if [[ -z "$ext_write_pid" ]] || ! kill -0 "$ext_write_pid" 2>/dev/null; then
+        ddcutil --bus "$ext_bus" setvcp 10 "$ext_target" >/dev/null 2>&1 &
+        ext_write_pid=$!
+        ext_last_set=$ext_target
+        ext_last_time=$now
+      fi
+    fi
+    [[ -n "${ABDEBUG:-}" ]] && log "ext: bus=$ext_bus lid=$lidc off=$ext_off target=$ext_target"
+  else
+    ext_last_set=-1   # monitor gone; re-sync when it returns
+  fi
+
+  # Publish state for the waybar module (atomic write; avoids a slow ddcutil
+  # call inside waybar and keeps the two processes off the same i2c bus).
+  { printf 'EXT_PRESENT=%s\nEXT_PCT=%s\nLID=%s\nWARN=%s\nINT_OFF=%s\nEXT_OFF=%s\n' \
+      "$([[ -n "$ext_bus" ]] && echo 1 || echo 0)" "$ext_last_set" \
+      "$([[ $lidc -eq 1 ]] && echo closed || echo open)" "$ext_warn" \
+      "$(printf '%.0f' "$offset_pct")" "$ext_off" \
+      > "$STATE_FILE.tmp" 2>/dev/null && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null; } || true
+
+  # Ambient keyboard target: Apple-style curve with hysteresis. Kept in amb_level
+  # (independent of the usage gate) so the lux bands don't get confused when we
+  # force the LED dark. Only moves off the current level once lux clears the
+  # crossed threshold by KBD_HYST (stops boundary flicker).
+  amb_level=$(awk -v l="$smoothed" -v cur="$amb_level" -v h="$KBD_HYST" \
+            -v t3="$KBD_LUX3" -v t2="$KBD_LUX2" -v t1="$KBD_LUX1" 'BEGIN{
+    if      (l < t3) lvl=3;
+    else if (l < t2) lvl=2;
+    else if (l < t1) lvl=1;
+    else             lvl=0;
+    if (cur < 0)    { print lvl; exit }     # first sample: no hysteresis
+    if (lvl == cur) { print cur; exit }
+    if (lvl > cur) {                         # getting darker -> brighter kbd
+      thr = (cur==0? t1 : (cur==1? t2 : t3));
+      if (l < thr*(1-h)) print lvl; else print cur;
+    } else {                                 # getting lighter -> dimmer kbd
+      thr = (cur==3? t3 : (cur==2? t2 : t1));
+      if (l > thr*(1+h)) print lvl; else print cur;
+    }
+  }')
+  # Publish the ambient target so the watcher can instant-on to the right level.
+  echo "$amb_level" > "$KBD_LEVEL_FILE" 2>/dev/null
+
+  # Usage gate: only actually light the keyboard if a BUILT-IN device (laptop
+  # keyboard/touchpad) was used within KBD_ACTIVE_SECS. So external-keyboard use
+  # or stepping away leaves it dark. Gate disabled -> pure ambient.
+  if (( KBD_GATE )); then
+    now=$(printf '%(%s)T' -1)
+    if [[ -e "$KBD_ACT_STAMP" ]]; then
+      age=$(( now - $(stat -c %Y "$KBD_ACT_STAMP" 2>/dev/null || echo 0) ))
+    else
+      age=999999
+    fi
+    (( age <= KBD_ACTIVE_SECS )) && want_kbd=$amb_level || want_kbd=0
+  else
+    want_kbd=$amb_level
+  fi
+  [[ -n "${ABDEBUG:-}" ]] && log "kbd: amb=$amb_level gate=$KBD_GATE age=${age:-NA} -> $want_kbd"
+
+  if (( want_kbd != last_kbd )); then
+    brightnessctl -q --device="$KBD_DEV" set "$want_kbd" >/dev/null 2>&1 && last_kbd=$want_kbd
+  fi
+
+  sleep "$POLL"
+done

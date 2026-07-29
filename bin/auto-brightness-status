@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Waybar custom module for the auto-brightness setup. Prints JSON with a screen-
+# brightness icon as the bar text and a rich tooltip: screen %, ambient lux with
+# a human label, and the keyboard backlight level. Polled by waybar (interval).
+# See ~/.local/bin/auto-brightness.
+set -u
+
+BL=/sys/class/backlight/intel_backlight
+KBD=/sys/class/leds/asus::kbd_backlight
+STATE_FILE="$HOME/.cache/auto-brightness.state"
+
+# Screen brightness percent (internal eDP panel).
+b=$(cat "$BL/brightness" 2>/dev/null || echo 0)
+bmax=$(cat "$BL/max_brightness" 2>/dev/null || echo 1)
+pct=$(( b * 100 / (bmax>0?bmax:1) ))
+
+# External-monitor state published by the daemon (never call ddcutil here — it's
+# slow and would collide with the daemon on the same i2c bus).
+ext_present=$(sed -n 's/^EXT_PRESENT=//p' "$STATE_FILE" 2>/dev/null)
+ext_pct=$(sed -n 's/^EXT_PCT=//p' "$STATE_FILE" 2>/dev/null)
+warn=$(sed -n 's/^WARN=//p' "$STATE_FILE" 2>/dev/null)
+int_off=$(sed -n 's/^INT_OFF=//p' "$STATE_FILE" 2>/dev/null)
+ext_off=$(sed -n 's/^EXT_OFF=//p' "$STATE_FILE" 2>/dev/null)
+
+# Is the internal panel actually on? (external-only setups disable eDP-1.)
+edp_off=0
+if command -v hyprctl >/dev/null 2>&1; then
+  if hyprctl monitors all 2>/dev/null | awk '/Monitor eDP-1/{m=1} m&&/disabled: true/{print "off"; exit}' | grep -q off; then
+    edp_off=1
+  fi
+fi
+edp_note=""; (( edp_off )) && edp_note="  (external-only — internal panel off)"
+
+# Pick the icon level from whichever panel the user is actually looking at:
+# the external monitor when the internal is off, otherwise the internal panel.
+iconpct=$pct
+if (( edp_off )) && [[ "${ext_present:-0}" == 1 && -n "${ext_pct:-}" && "$ext_pct" -ge 0 ]]; then
+  iconpct=$ext_pct
+fi
+
+# Same 7 glyphs the stock waybar backlight module uses, dim -> bright.
+icons=("󰃚" "󰃛" "󰃜" "󰃝" "󰃞" "󰃟" "󰃠")
+idx=$(( iconpct * (${#icons[@]}-1) / 100 )); (( idx<0 )) && idx=0; (( idx>=${#icons[@]} )) && idx=$((${#icons[@]}-1))
+icon=${icons[$idx]}
+
+# Ambient lux from the ALS.
+lux=""
+for d in /sys/bus/iio/devices/iio:device*; do
+  [[ "$(cat "$d/name" 2>/dev/null)" == als ]] || continue
+  raw=$(cat "$d/in_illuminance_raw" 2>/dev/null) || continue
+  sc=$(cat "$d/in_illuminance_scale" 2>/dev/null); sc=${sc:-1}
+  lux=$(awk -v r="$raw" -v s="$sc" 'BEGIN{printf "%.0f", r*s}')
+  break
+done
+
+# Human label for the lux reading (illuminance reference points).
+label() {
+  local l=$1
+  if   (( l < 3 ));     then echo "Pitch black"
+  elif (( l < 15 ));    then echo "Very dark — night"
+  elif (( l < 50 ));    then echo "Dim room"
+  elif (( l < 150 ));   then echo "Low indoor light"
+  elif (( l < 400 ));   then echo "Well-lit room"
+  elif (( l < 1000 ));  then echo "Bright indoors"
+  elif (( l < 5000 ));  then echo "Overcast daylight"
+  elif (( l < 20000 )); then echo "Daylight / shade"
+  else                       echo "Direct sun ☀"
+  fi
+}
+
+# Keyboard backlight level.
+kb=$(cat "$KBD/brightness" 2>/dev/null || echo 0)
+kbmax=$(cat "$KBD/max_brightness" 2>/dev/null || echo 3)
+
+if [[ -n "$lux" ]]; then
+  luxline="Sensor: ${lux} lux — $(label "$lux")"
+else
+  luxline="Sensor: unavailable"
+fi
+
+# External-monitor brightness line (only when one is connected).
+extline=""
+if [[ "${ext_present:-0}" == 1 && -n "${ext_pct:-}" && "$ext_pct" -ge 0 ]]; then
+  extline="\nExternal: ${ext_pct}%"
+fi
+
+# Persistent manual offset (per-EDID). Shown only when a display is biased, so
+# the user knows why brightness sits above/below the pure ambient curve.
+offline=""
+fmt_off() { local v=$1; [[ "$v" =~ ^-?[0-9]+$ ]] && (( v != 0 )) && printf '%s%d%%' "$([[ $v -gt 0 ]] && echo +)" "$v"; }
+io=$(fmt_off "${int_off:-0}"); eo=$(fmt_off "${ext_off:-0}")
+if [[ -n "$io" && "${ext_present:-0}" == 1 ]]; then
+  offline="\nManual offset: internal ${io}, external ${eo:-0%}"
+elif [[ -n "$io" ]]; then
+  offline="\nManual offset: ${io}"
+elif [[ -n "$eo" ]]; then
+  offline="\nManual offset: external ${eo}"
+fi
+
+# Lid-closed (or other) warning from the daemon, shown prominently.
+warnline=""
+[[ -n "${warn:-}" ]] && warnline="\n⚠ ${warn}"
+
+tooltip="Screen: ${pct}%${edp_note}${extline}\n${luxline}\nKeyboard: level ${kb}/${kbmax}${offline}${warnline}"
+
+printf '{"text":"%s","tooltip":"%s","class":"senslight"}\n' "$icon" "$tooltip"
