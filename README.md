@@ -78,8 +78,13 @@ Debug with `ABDEBUG=1 ~/.local/bin/auto-brightness` (foreground, verbose).
 ## How it fits together
 
 - `bin/auto-brightness` — the daemon (the only long-running piece).
-- `bin/auto-brightness-status` — waybar module: reads state the daemon publishes to
+- `bin/auto-brightness-status` — status readout: reads state the daemon publishes to
   `~/.cache/auto-brightness.state` (never calls `ddcutil` itself, to stay off the i2c bus).
+  Two output modes:
+  - no arguments — the waybar `{"text","tooltip","class"}` shape.
+  - `--json` — the same readings as discrete fields (`screen`, `lux`, `lux_label`, `kbd`,
+    `int_offset`, `ext_offset`, …), for bars that draw their own layout rather than
+    consuming a prose tooltip.
 - `bin/auto-brightness-scroll` — waybar scroll handler; nudges the external monitor (or the
   internal panel when none is attached) and persists the per-EDID offset.
 

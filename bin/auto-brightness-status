@@ -1,9 +1,26 @@
 #!/usr/bin/env bash
-# Waybar custom module for the auto-brightness setup. Prints JSON with a screen-
+# Status readout for the auto-brightness setup. Prints JSON with a screen-
 # brightness icon as the bar text and a rich tooltip: screen %, ambient lux with
-# a human label, and the keyboard backlight level. Polled by waybar (interval).
-# See ~/.local/bin/auto-brightness.
+# a human label, and the keyboard backlight level. See ~/.local/bin/auto-brightness.
+#
+# Two output modes:
+#   (no args)  the original Waybar {"text","tooltip","class"} shape — byte for
+#              byte what it always printed. Do not change it.
+#   --json     the same readings as discrete fields, for callers that render
+#              their own layout instead of a prose tooltip. Added 2026-08-16 for
+#              the Omarchy 4 shell plugin (~/.config/omarchy/plugins/realgbb.senslight),
+#              which draws a panel and needs the numbers, not a tooltip string.
 set -u
+
+MODE=waybar
+case "${1:-}" in
+  --json) MODE=json ;;
+  "") ;;
+  *)
+    echo "usage: $(basename "$0") [--json]" >&2
+    exit 1
+    ;;
+esac
 
 BL=/sys/class/backlight/intel_backlight
 KBD=/sys/class/leds/asus::kbd_backlight
@@ -102,5 +119,25 @@ warnline=""
 [[ -n "${warn:-}" ]] && warnline="\n⚠ ${warn}"
 
 tooltip="Screen: ${pct}%${edp_note}${extline}\n${luxline}\nKeyboard: level ${kb}/${kbmax}${offline}${warnline}"
+
+if [[ $MODE == json ]]; then
+  # Discrete fields for callers that draw their own layout. Only `warn` can carry
+  # free text, so it's the only value that needs escaping.
+  esc() { printf '%s' "${1:-}" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+  luxval=${lux:-}
+  printf '{'
+  printf '"icon":"%s",' "$icon"
+  printf '"screen":%d,' "${pct:-0}"
+  printf '"internal_on":%s,' "$( ((edp_off)) && echo false || echo true )"
+  printf '"ext_present":%s,' "$([[ ${ext_present:-0} == 1 ]] && echo true || echo false)"
+  printf '"ext_screen":%d,' "${ext_pct:--1}"
+  printf '"lux":%s,' "${luxval:-null}"
+  printf '"lux_label":"%s",' "$([[ -n $luxval ]] && label "$luxval" || echo unavailable)"
+  printf '"kbd":%d,"kbd_max":%d,' "${kb:-0}" "${kbmax:-3}"
+  printf '"int_offset":%d,"ext_offset":%d,' "${int_off:-0}" "${ext_off:-0}"
+  printf '"warn":"%s"' "$(esc "${warn:-}")"
+  printf '}\n'
+  exit 0
+fi
 
 printf '{"text":"%s","tooltip":"%s","class":"senslight"}\n' "$icon" "$tooltip"
